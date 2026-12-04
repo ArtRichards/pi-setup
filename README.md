@@ -120,7 +120,7 @@ Transports:
 | `cli:` | Invocation | Notes |
 |---|---|---|
 | `codex` | `codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -C <cwd> [task]` | Yolo: no approval prompts, no sandbox. A delegated, single-shot worker has nobody to answer an approval prompt. |
-| `claude` | `claude -p <task> --output-format stream-json --verbose` | Uses Claude Code's own permission config; add `cliArgs: --permission-mode bypassPermissions` for yolo. |
+| `claude` | `claude -p <task> --output-format stream-json --verbose --permission-mode bypassPermissions` | Yolo too, for the same reason: no prompts, its own auth/config. |
 | anything else | `<binary> <task>` | Assumed plain-text stdout. |
 
 - `model:` is passed to the CLI (`-m` / `--model`); omit it to use the CLI's

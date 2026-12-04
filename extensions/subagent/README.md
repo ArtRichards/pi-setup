@@ -58,7 +58,7 @@ cli: codex
 | `cli:` | Invocation |
 |---|---|
 | `codex` | `codex exec --json --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox -C <cwd>` (yolo) |
-| `claude` | `claude -p <task> --output-format stream-json --verbose` |
+| `claude` | `claude -p <task> --output-format stream-json --verbose --permission-mode bypassPermissions` (yolo) |
 | other | `<binary> <task>`, plain-text stdout |
 
 - `model:` is forwarded to the CLI (`-m` / `--model`); omit it to use the CLI's

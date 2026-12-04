@@ -77,7 +77,8 @@ export interface BuildCliInvocationOptions {
 }
 
 /**
- * Codex runs with approvals and sandboxing disabled ("yolo"). A subagent is a
+ * Both transports run "yolo": Codex with approvals and sandboxing disabled,
+ * Claude Code with `--permission-mode bypassPermissions`. A subagent is a
  * single-shot, already-delegated worker: the delegating session decided to run
  * it and is waiting on its result, so an approval prompt has nobody to answer it
  * and would simply hang until timeout. The caller's own permission boundary is
@@ -94,7 +95,17 @@ export function buildCliInvocation(options: BuildCliInvocationOptions): { comman
 	const { cli, task, cwd, model, systemPromptPath, systemPromptText, cliArgs = [] } = options;
 
 	if (cli === "claude") {
-		const args = ["-p", task, "--output-format", "stream-json", "--verbose"];
+		const args = [
+			"-p",
+			task,
+			"--output-format",
+			"stream-json",
+			"--verbose",
+			// Same reasoning as Codex below: a delegated single-shot worker has
+			// nobody to answer a permission prompt, so the CLI must not ask.
+			"--permission-mode",
+			"bypassPermissions",
+		];
 		if (model) args.push("--model", model);
 		if (systemPromptPath) args.push("--append-system-prompt", systemPromptPath);
 		args.push(...cliArgs);

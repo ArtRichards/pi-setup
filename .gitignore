@@ -1,0 +1,12 @@
+# Credentials and machine-local state — never commit
+auth.json
+sessions/
+models-store.json
+*.log
+*.bak-*
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+node_modules/

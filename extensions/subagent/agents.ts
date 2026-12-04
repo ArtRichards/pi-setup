@@ -14,6 +14,14 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[];
 	model?: string;
+	/**
+	 * Run this agent as an external coding CLI instead of a child Pi process:
+	 * `cli: claude` -> `claude -p`, `cli: codex` -> `codex exec`, any other
+	 * value is treated as a binary taking the task as its last argument.
+	 */
+	cli?: string;
+	/** Extra raw arguments appended to the CLI invocation. */
+	cliArgs?: string[];
 	systemPrompt: string;
 	source: AgentSource;
 	filePath: string;
@@ -57,6 +65,8 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	cli?: unknown;
+	cliArgs?: unknown;
 };
 
 /**
@@ -78,6 +88,22 @@ function parseToolList(value: unknown): string[] | undefined {
 		.map((t) => t.trim())
 		.filter(Boolean);
 	return tools.length > 0 ? tools : undefined;
+}
+
+/**
+ * Normalize a frontmatter `cliArgs` value to a list of raw CLI arguments.
+ *
+ * Accepts a YAML array (`cliArgs: ["--sandbox", "workspace-write"]`) or a
+ * whitespace-separated string (`cliArgs: --sandbox workspace-write`). No shell
+ * quoting is performed: an argument containing spaces must use array form.
+ */
+function parseArgList(value: unknown): string[] | undefined {
+	const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(/\s+/) : [];
+	const args = raw
+		.filter((a): a is string => typeof a === "string")
+		.map((a) => a.trim())
+		.filter(Boolean);
+	return args.length > 0 ? args : undefined;
 }
 
 function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig[] {
@@ -117,6 +143,8 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 			description: frontmatter.description,
 			tools: parseToolList(frontmatter.tools),
 			model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
+			cli: typeof frontmatter.cli === "string" ? frontmatter.cli.trim() || undefined : undefined,
+			cliArgs: parseArgList(frontmatter.cliArgs),
 			systemPrompt: body,
 			source,
 			filePath,

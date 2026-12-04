@@ -34,6 +34,13 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, GENERAL_AGENT, GENERAL_AGENT_NAME, discoverAgents } from "./agents.ts";
+import {
+	applyCliLine,
+	buildCliInvocation,
+	cliFinalText,
+	createCliRunState,
+	type CliRunState,
+} from "./clis.ts";
 
 const MAX_PARALLEL_TASKS = 8;
 const MAX_CONCURRENCY = 4;
@@ -370,6 +377,242 @@ function createUnstartedResult(
 	};
 }
 
+const EMPTY_USAGE = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 });
+
+/**
+ * Wrap CLI output in a Message-shaped record so the existing renderer (tool
+ * call previews, final-output extraction, markdown) works unchanged.
+ */
+function syntheticAssistantMessages(
+	state: CliRunState,
+	fallbackModel: string,
+	finalText: string | undefined,
+): Message[] {
+	const model = state.model ?? fallbackModel;
+	const make = (content: any[]): Message =>
+		({
+			role: "assistant",
+			content,
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "endTurn",
+			timestamp: Date.now(),
+		}) as unknown as Message;
+
+	const messages: Message[] = [];
+	let lastText: string | undefined;
+	for (const item of state.items) {
+		if (item.type === "text") {
+			lastText = item.text;
+			messages.push(make([{ type: "text", text: item.text }]));
+		} else {
+			messages.push(make([{ type: "toolCall", id: `${item.name}-${messages.length}`, name: item.name, arguments: item.args }]));
+		}
+	}
+	if (finalText && finalText !== lastText) {
+		messages.push(make([{ type: "text", text: finalText }]));
+	}
+	return messages;
+}
+
+/**
+ * Run an agent as an external coding CLI (`cli:` frontmatter) instead of a
+ * child Pi process. The CLI brings its own auth, system prompt, hooks, and
+ * sandbox; Pi only feeds the task in and collects the transcript.
+ */
+async function runCliAgent(
+	dispatchDefaults: DispatchDefaults,
+	resolvedAgent: ResolvedAgent,
+	agentName: string,
+	task: string,
+	step: number | undefined,
+	signal: AbortSignal | undefined,
+	onUpdate: OnUpdateCallback | undefined,
+	makeDetails: (results: SingleResult[]) => SubagentDetails,
+): Promise<SingleResult> {
+	const agent = resolvedAgent.agent as AgentConfig;
+	const cli = agent.cli as string;
+	const cwd = resolvedAgent.cwd;
+	const model = agent.model ?? undefined;
+	const label = model ? `${cli}:${model}` : cli;
+
+	const state = createCliRunState();
+	const currentResult: SingleResult = {
+		agent: agentName,
+		agentSource: agent.source,
+		task,
+		status: "running",
+		exitCode: null,
+		messages: [],
+		stderr: "",
+		usage: EMPTY_USAGE(),
+		model: label,
+		step,
+	};
+
+	const sync = (finalText?: string) => {
+		currentResult.messages = syntheticAssistantMessages(state, label, finalText);
+		currentResult.usage = { ...state.usage };
+		if (state.model && !model) currentResult.model = `${cli}:${state.model}`;
+	};
+
+	const emitUpdate = () => {
+		sync();
+		onUpdate?.({
+			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
+			details: makeDetails([currentResult]),
+		});
+	};
+
+	let tmpPromptDir: string | null = null;
+	let tmpPromptPath: string | null = null;
+
+	try {
+		if (signal?.aborted) {
+			currentResult.status = "aborted";
+			currentResult.errorMessage = "Subagent was aborted before starting";
+			return currentResult;
+		}
+
+		if (agent.systemPrompt.trim() && cli === "claude") {
+			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+			tmpPromptDir = tmp.dir;
+			tmpPromptPath = tmp.filePath;
+		}
+
+		const invocation = buildCliInvocation({
+			cli,
+			task,
+			cwd,
+			model,
+			systemPromptPath: tmpPromptPath ?? undefined,
+			systemPromptText: cli === "codex" ? agent.systemPrompt : undefined,
+			cliArgs: agent.cliArgs,
+		});
+
+		emitUpdate();
+		let wasAborted = false;
+		const outcome = await new Promise<ProcessOutcome>((resolve) => {
+			let settled = false;
+			let exited = false;
+			let closed = false;
+			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let buffer = "";
+			let proc: ReturnType<typeof spawn>;
+
+			const finish = (result: ProcessOutcome) => {
+				if (settled) return;
+				settled = true;
+				closed = true;
+				if (killTimer) clearTimeout(killTimer);
+				if (signal) signal.removeEventListener("abort", abortProcess);
+				resolve(result);
+			};
+			const abortProcess = () => {
+				if (closed || exited || proc.exitCode !== null || proc.signalCode !== null) return;
+				if (!proc.kill("SIGTERM")) return;
+				wasAborted = true;
+				killTimer = setTimeout(() => {
+					if (!closed && !exited) proc.kill("SIGKILL");
+				}, 5000);
+			};
+
+			const processLine = (line: string) => {
+				if (applyCliLine(state, cli, line)) emitUpdate();
+			};
+
+			try {
+				proc = spawn(invocation.command, invocation.args, {
+					cwd,
+					shell: false,
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+			} catch (error) {
+				finish({
+					code: null,
+					signal: null,
+					spawnError: error instanceof Error ? error : new Error(String(error)),
+				});
+				return;
+			}
+
+			proc.stdout?.on("data", (data) => {
+				buffer += data.toString();
+				const lines = buffer.split("\n");
+				buffer = lines.pop() || "";
+				for (const line of lines) processLine(line);
+			});
+			proc.stderr?.on("data", (data) => {
+				currentResult.stderr += data.toString();
+			});
+			proc.on("exit", () => {
+				exited = true;
+			});
+			proc.on("close", (code, terminationSignal) => {
+				if (buffer.trim()) processLine(buffer);
+				finish({ code, signal: terminationSignal });
+			});
+			proc.on("error", (error) => {
+				finish({ code: null, signal: null, spawnError: error });
+			});
+
+			if (signal) {
+				if (signal.aborted) abortProcess();
+				else signal.addEventListener("abort", abortProcess, { once: true });
+			}
+		});
+
+		currentResult.exitCode = outcome.code;
+		currentResult.terminationSignal = outcome.signal ?? undefined;
+		sync(cliFinalText(state));
+
+		if (wasAborted) {
+			currentResult.status = "aborted";
+			currentResult.errorMessage ||= "Subagent was aborted";
+		} else if (outcome.spawnError) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = `Failed to spawn ${invocation.command}: ${outcome.spawnError.message}`;
+		} else if (outcome.signal) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
+		} else if (state.isError) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= state.errorMessage ?? `${cli} reported an error`;
+		} else if (outcome.code !== 0) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= state.errorMessage ?? `Subagent exited with code ${outcome.code}`;
+		} else {
+			currentResult.status = "completed";
+		}
+		if (state.errorMessage) currentResult.errorMessage = state.errorMessage;
+		return currentResult;
+	} finally {
+		if (tmpPromptPath) {
+			try {
+				fs.unlinkSync(tmpPromptPath);
+			} catch {
+				/* ignore */
+			}
+		}
+		if (tmpPromptDir) {
+			try {
+				fs.rmdirSync(tmpPromptDir);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+}
+
 async function runSingleAgent(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
@@ -397,8 +640,12 @@ async function runSingleAgent(
 		);
 	}
 
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
-	const inheritsDispatchConfig = !agent.model;
+	// An agent with `cli:` runs as that CLI instead of a child Pi process.
+	if (agent.cli) {
+		return runCliAgent(dispatchDefaults, resolvedAgent, agentName, task, step, signal, onUpdate, makeDetails);
+	}
+
+	const args: string[] = ["--mode", "json", "-p", "--no-session"];	const inheritsDispatchConfig = !agent.model;
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
 	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {

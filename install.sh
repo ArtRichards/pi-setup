@@ -12,12 +12,16 @@ if ! command -v pi >/dev/null 2>&1; then
 fi
 
 mkdir -p "$DEST"
+# Backups live outside the scanned directories: Pi loads every extension directory
+# under extensions/, so a stale <name>.bak-*/ copy would race the fresh install.
+BACKUP_DIR="$DEST/.backups"
 
 backup() {
 	local target="$1"
 	if [ -e "$target" ] && [ ! -L "$target" ]; then
-		mv "$target" "$target.bak-$STAMP"
-		echo "  backed up $(basename "$target") -> $(basename "$target").bak-$STAMP"
+		mkdir -p "$BACKUP_DIR"
+		mv "$target" "$BACKUP_DIR/$(basename "$target").bak-$STAMP"
+		echo "  backed up $(basename "$target") -> .backups/$(basename "$target").bak-$STAMP"
 	fi
 }
 
@@ -37,6 +41,18 @@ if [ -d "$SRC/extensions" ]; then
 		backup "$DEST/extensions/$name"
 		cp -R "$dir" "$DEST/extensions/$name"
 		echo "  installed extensions/$name"
+	done
+fi
+
+# Optional agent definitions (subagent roles, including CLI transports).
+if [ -d "$SRC/agents" ]; then
+	mkdir -p "$DEST/agents"
+	for f in "$SRC"/agents/*.md; do
+		[ -f "$f" ] || continue
+		name="$(basename "$f")"
+		backup "$DEST/agents/$name"
+		cp "$f" "$DEST/agents/$name"
+		echo "  installed agents/$name"
 	done
 fi
 
